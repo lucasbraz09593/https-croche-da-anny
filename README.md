@@ -19,6 +19,6 @@ ou visitantes e podem ser removidos ao limpar os dados do navegador.
 
 Este projeto é uma demonstração front-end: as credenciais ficam no código e não
 protegem uma loja publicada. Para uso real, conecte uma autenticação segura e
-um backend com banco de dados e armazenamento de imagens. Também substitua o
-número de exemplo do link do WhatsApp em `index.html` (`5500000000000`) pelo
-número comercial e atualize as fotos e informações dos produtos de exemplo.
+um backend com banco de dados e armazenamento de imagens. O link do WhatsApp
+está configurado para o número comercial informado. Atualize também as fotos e
+informações dos produtos de exemplo antes de publicar.

@@ -1,6 +1,12 @@
 const STORAGE_KEY = "croche-da-anny-products";
 const ADMIN_EMAIL = "admin@crochedaanny.com";
 const ADMIN_PASSWORD = "croche123";
+const SUPABASE_URL = "";
+const SUPABASE_ANON_KEY = "";
+const SUPABASE_BUCKET = "product-images";
+const SUPABASE_TABLE = "products";
+const SUPABASE_SESSION_KEY = "croche-da-anny-supabase-session";
+const supabaseEnabled = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
 const starterProducts = [
   {
@@ -41,9 +47,19 @@ const emptyState = document.querySelector("#empty-state");
 const adminDialog = document.querySelector("#admin-dialog");
 const adminContent = document.querySelector("#admin-content");
 const toast = document.querySelector("#toast");
+let supabaseSession = loadSupabaseSession();
 let activeFilter = "Todos";
-let products = loadProducts();
+let products = supabaseEnabled ? [] : loadProducts();
 let toastTimeout;
+
+function loadSupabaseSession() {
+  try {
+    return JSON.parse(sessionStorage.getItem(SUPABASE_SESSION_KEY) || "null");
+  } catch (error) {
+    console.error("Não foi possível carregar a sessão da artesã.", error);
+    return null;
+  }
+}
 
 function loadProducts() {
   try {
@@ -71,6 +87,79 @@ function saveProducts() {
     );
     return false;
   }
+}
+
+async function supabaseRequest(path, { method = "GET", body, headers = {} } = {}) {
+  if (
+    supabaseSession?.refresh_token &&
+    supabaseSession.expires_at &&
+    supabaseSession.expires_at * 1000 < Date.now() + 60_000
+  ) {
+    const response = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+      method: "POST",
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ refresh_token: supabaseSession.refresh_token }),
+    });
+    if (!response.ok) {
+      supabaseSession = null;
+      sessionStorage.removeItem(SUPABASE_SESSION_KEY);
+      throw new Error("A sessão expirou. Entre novamente na área da artesã.");
+    }
+    supabaseSession = await response.json();
+    sessionStorage.setItem(SUPABASE_SESSION_KEY, JSON.stringify(supabaseSession));
+  }
+
+  const requestHeaders = {
+    apikey: SUPABASE_ANON_KEY,
+    Authorization: `Bearer ${supabaseSession?.access_token || SUPABASE_ANON_KEY}`,
+    ...headers,
+  };
+  if (body && !(body instanceof Blob)) {
+    requestHeaders["Content-Type"] = "application/json";
+  }
+
+  const response = await fetch(`${SUPABASE_URL}${path}`, {
+    method,
+    headers: requestHeaders,
+    body: body instanceof Blob ? body : body ? JSON.stringify(body) : undefined,
+  });
+  if (!response.ok) {
+    const details = await response.text();
+    throw new Error(`Supabase respondeu ${response.status}: ${details}`);
+  }
+
+  const responseBody = await response.text();
+  return responseBody ? JSON.parse(responseBody) : null;
+}
+
+async function refreshProducts() {
+  const loadedProducts = await supabaseRequest(
+    `/rest/v1/${SUPABASE_TABLE}?select=*&order=created_at.desc`,
+  );
+  products = loadedProducts;
+  renderProducts();
+  renderAdminProducts();
+}
+
+async function uploadProductImage(file) {
+  const image = await resizeImage(file, true);
+  const imagePath = `${crypto.randomUUID()}.jpg`;
+  await supabaseRequest(
+    `/storage/v1/object/${SUPABASE_BUCKET}/${imagePath}`,
+    {
+      method: "POST",
+      body: image,
+      headers: {
+        "Content-Type": "image/jpeg",
+        "x-upsert": "false",
+      },
+    },
+  );
+  return `${SUPABASE_URL}/storage/v1/object/public/${SUPABASE_BUCKET}/${imagePath}`;
 }
 
 function formatPrice(price) {
@@ -163,22 +252,43 @@ function showLogin() {
       </p>
       <button class="login-submit" type="submit">Entrar na área administrativa</button>
     </form>
-    <p class="demo-hint">
+    ${supabaseEnabled ? "" : `<p class="demo-hint">
       Acesso de demonstração: <strong>admin@crochedaanny.com</strong> /
       <strong>croche123</strong>
-    </p>
+    </p>`}
     <p class="storage-note">
-      Esta demonstração salva as peças apenas neste navegador. Para proteger
-      informações e administrar a loja em outros dispositivos, conecte um
-      serviço de autenticação e banco de dados.
+      ${
+        supabaseEnabled
+          ? "Entre com a conta da artesã criada no Supabase."
+          : "Esta demonstração salva as peças apenas neste navegador. Configure o Supabase no app.js para compartilhar fotos e produtos com todos os visitantes."
+      }
     </p>
   `;
 
-  adminContent.querySelector("#login-form").addEventListener("submit", (event) => {
+  adminContent.querySelector("#login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const formData = new FormData(event.currentTarget);
     const email = String(formData.get("email")).trim();
     const password = String(formData.get("password"));
+
+    if (supabaseEnabled) {
+      const submitButton = event.currentTarget.querySelector("button[type=submit]");
+      submitButton.disabled = true;
+      try {
+        supabaseSession = await supabaseRequest("/auth/v1/token?grant_type=password", {
+          method: "POST",
+          body: { email, password },
+        });
+        sessionStorage.setItem(SUPABASE_SESSION_KEY, JSON.stringify(supabaseSession));
+        await refreshProducts();
+        showAdminPanel();
+      } catch (error) {
+        console.error("Não foi possível entrar na área da artesã.", error);
+        adminContent.querySelector("#login-error").hidden = false;
+        submitButton.disabled = false;
+      }
+      return;
+    }
 
     if (email !== ADMIN_EMAIL || password !== ADMIN_PASSWORD) {
       adminContent.querySelector("#login-error").hidden = false;
@@ -231,17 +341,29 @@ function showAdminPanel() {
     </form>
     <div class="admin-products" id="admin-products"></div>
     <p class="storage-note">
-      Seus produtos ficam salvos somente neste navegador. Fotos são reduzidas
-      para economizar espaço.
+      ${
+        supabaseEnabled
+          ? "Produtos e fotos são compartilhados com os visitantes pelo Supabase."
+          : "Os produtos e fotos ficam somente neste navegador até que o Supabase seja configurado."
+      }
     </p>
   `;
 
   adminContent.querySelector("#logout-button").addEventListener("click", () => {
+    supabaseSession = null;
+    sessionStorage.removeItem(SUPABASE_SESSION_KEY);
     sessionStorage.removeItem("croche-da-anny-admin");
     showLogin();
   });
 
   adminContent.querySelector("#product-form").addEventListener("submit", addProduct);
+  if (!supabaseEnabled) {
+    const warning = document.createElement("p");
+    warning.className = "storage-note";
+    warning.textContent =
+      "Para publicar alterações para todos, preencha SUPABASE_URL e SUPABASE_ANON_KEY no início de app.js.";
+    adminContent.querySelector("#product-form").before(warning);
+  }
   renderAdminProducts();
 }
 
@@ -276,7 +398,23 @@ function renderAdminProducts() {
     removeButton.setAttribute("aria-label", `Remover ${product.name}`);
     removeButton.addEventListener("click", () => removeProduct(product.id));
 
-    row.append(image, meta, removeButton);
+    const imageInput = document.createElement("input");
+    imageInput.type = "file";
+    imageInput.accept = "image/*";
+    imageInput.hidden = true;
+    imageInput.setAttribute("aria-label", `Escolher nova foto para ${product.name}`);
+    imageInput.addEventListener("change", (event) => {
+      const file = event.currentTarget.files?.[0];
+      if (file) replaceProductImage(product.id, file);
+    });
+
+    const changeImageButton = document.createElement("button");
+    changeImageButton.className = "delete-product";
+    changeImageButton.type = "button";
+    changeImageButton.textContent = "Trocar foto";
+    changeImageButton.addEventListener("click", () => imageInput.click());
+
+    row.append(image, meta, changeImageButton, imageInput, removeButton);
     list.append(row);
   });
 }
@@ -295,7 +433,9 @@ async function addProduct(event) {
     }
 
     try {
-      image = await resizeImage(file);
+      image = supabaseEnabled
+        ? await uploadProductImage(file)
+        : await resizeImage(file);
     } catch (error) {
       console.error("Não foi possível processar a foto escolhida.", error);
       showToast("Não foi possível abrir essa foto. Tente outro arquivo.");
@@ -304,7 +444,7 @@ async function addProduct(event) {
   }
 
   const newProduct = {
-    id: `produto-${Date.now()}`,
+    id: supabaseEnabled ? crypto.randomUUID() : `produto-${Date.now()}`,
     name: String(formData.get("name")).trim(),
     category: String(formData.get("category")),
     price: Number(formData.get("price")),
@@ -320,10 +460,25 @@ async function addProduct(event) {
     return;
   }
 
-  products = [newProduct, ...products];
-  if (!saveProducts()) {
-    products = products.filter((product) => product.id !== newProduct.id);
-    return;
+  if (supabaseEnabled) {
+    try {
+      await supabaseRequest(`/rest/v1/${SUPABASE_TABLE}`, {
+        method: "POST",
+        body: newProduct,
+        headers: { Prefer: "return=minimal" },
+      });
+    } catch (error) {
+      console.error("Não foi possível salvar a peça no Supabase.", error);
+      showToast("Não foi possível salvar a peça. Verifique a conexão e as permissões.");
+      return;
+    }
+    products = [newProduct, ...products];
+  } else {
+    products = [newProduct, ...products];
+    if (!saveProducts()) {
+      products = products.filter((product) => product.id !== newProduct.id);
+      return;
+    }
   }
 
   activeFilter = "Todos";
@@ -336,7 +491,45 @@ async function addProduct(event) {
   showToast("Peça adicionada à sua vitrine!");
 }
 
-function resizeImage(file) {
+async function replaceProductImage(id, file) {
+  if (!file.type.startsWith("image/")) {
+    showToast("Escolha um arquivo de imagem válido.");
+    return;
+  }
+
+  try {
+    let image;
+    if (supabaseEnabled) {
+      image = await uploadProductImage(file);
+      await supabaseRequest(`/rest/v1/${SUPABASE_TABLE}?id=eq.${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: { image },
+        headers: { Prefer: "return=minimal" },
+      });
+    } else {
+      image = await resizeImage(file);
+      const originalProducts = products;
+      products = products.map((product) =>
+        product.id === id ? { ...product, image } : product,
+      );
+      if (!saveProducts()) {
+        products = originalProducts;
+        return;
+      }
+    }
+    products = products.map((product) =>
+      product.id === id ? { ...product, image } : product,
+    );
+    renderProducts();
+    renderAdminProducts();
+    showToast("Foto atualizada na vitrine.");
+  } catch (error) {
+    console.error("Não foi possível atualizar a foto.", error);
+    showToast("Não foi possível atualizar a foto. Verifique a conexão e tente novamente.");
+  }
+}
+
+function resizeImage(file, returnBlob = false) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error("Falha ao ler a imagem."));
@@ -356,7 +549,18 @@ function resizeImage(file) {
         }
 
         context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/jpeg", 0.78));
+        if (returnBlob) {
+          canvas.toBlob(
+            (blob) => {
+              if (blob) resolve(blob);
+              else reject(new Error("Não foi possível preparar a imagem."));
+            },
+            "image/jpeg",
+            0.78,
+          );
+        } else {
+          resolve(canvas.toDataURL("image/jpeg", 0.78));
+        }
       };
       image.src = String(reader.result);
     };
@@ -367,6 +571,23 @@ function resizeImage(file) {
 function removeProduct(id) {
   const removedProduct = products.find((product) => product.id === id);
   if (!removedProduct) return;
+
+  if (supabaseEnabled) {
+    supabaseRequest(`/rest/v1/${SUPABASE_TABLE}?id=eq.${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    })
+      .then(() => {
+        products = products.filter((product) => product.id !== id);
+        renderProducts();
+        renderAdminProducts();
+        showToast("Peça removida da vitrine.");
+      })
+      .catch((error) => {
+        console.error("Não foi possível remover a peça do Supabase.", error);
+        showToast("Não foi possível remover a peça. Verifique a conexão e tente novamente.");
+      });
+    return;
+  }
 
   products = products.filter((product) => product.id !== id);
   if (!saveProducts()) {
@@ -391,7 +612,10 @@ document.querySelector("#filter-list").addEventListener("click", (event) => {
 });
 
 document.querySelector("#admin-trigger").addEventListener("click", () => {
-  if (sessionStorage.getItem("croche-da-anny-admin") === "true") {
+  if (
+    supabaseSession?.access_token ||
+    sessionStorage.getItem("croche-da-anny-admin") === "true"
+  ) {
     showAdminPanel();
   } else {
     showLogin();
@@ -411,3 +635,9 @@ adminDialog.addEventListener("click", (event) => {
 
 document.querySelector("#current-year").textContent = String(new Date().getFullYear());
 renderProducts();
+if (supabaseEnabled) {
+  refreshProducts().catch((error) => {
+    console.error("Não foi possível carregar os produtos do Supabase.", error);
+    showToast("Não foi possível carregar a vitrine. Tente atualizar a página.");
+  });
+}
